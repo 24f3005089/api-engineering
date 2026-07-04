@@ -1,149 +1,91 @@
 from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional
-import uuid
+from uuid import uuid4
 import time
-import base64
 
-app = FastAPI(title="Orders API")
+app = FastAPI()
 
-# -----------------------------
-# CORS
-# -----------------------------
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],   # allow browser grader
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# -----------------------------
-# Constants
-# -----------------------------
 TOTAL_ORDERS = 58
 RATE_LIMIT = 18
-WINDOW = 10  # seconds
+WINDOW = 10
 
-# -----------------------------
-# Fixed catalog
-# -----------------------------
-orders_catalog = [
-    {
-        "id": i,
-        "item": f"Item {i}",
-        "price": round(100 + i * 2.5, 2)
-    }
-    for i in range(1, TOTAL_ORDERS + 1)
-]
+orders = [{"id": i} for i in range(1, TOTAL_ORDERS + 1)]
 
-# -----------------------------
-# Storage
-# -----------------------------
 idempotency_store = {}
-
 client_requests = {}
 
-# -----------------------------
-# Models
-# -----------------------------
-class OrderRequest(BaseModel):
-    item: str = "Sample Item"
-    quantity: int = 1
+
+class Order(BaseModel):
+    item: str = "demo"
 
 
-# -----------------------------
-# Rate Limiter
-# -----------------------------
-def check_rate_limit(client_id: str, response: Response):
-    now = time.time()
-
-    timestamps = client_requests.get(client_id, [])
-
-    timestamps = [t for t in timestamps if now - t < WINDOW]
-
-    if len(timestamps) >= RATE_LIMIT:
-        retry_after = WINDOW - (now - timestamps[0])
-        response.headers["Retry-After"] = str(int(retry_after) + 1)
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded",
-            headers={"Retry-After": str(int(retry_after) + 1)},
-        )
-
-    timestamps.append(now)
-    client_requests[client_id] = timestamps
-
-
-# -----------------------------
-# POST /orders
-# -----------------------------
 @app.post("/orders", status_code=201)
 def create_order(
-    order: OrderRequest,
+    order: Order,
     response: Response,
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
-    client_id: str = Header("anonymous", alias="X-Client-Id"),
 ):
-
-    check_rate_limit(client_id, response)
-
     if idempotency_key in idempotency_store:
         return idempotency_store[idempotency_key]
 
     created = {
-        "id": str(uuid.uuid4()),
-        "item": order.item,
-        "quantity": order.quantity,
+        "id": str(uuid4()),
+        "item": order.item
     }
 
     idempotency_store[idempotency_key] = created
-
     return created
 
 
-# -----------------------------
-# Cursor helpers
-# -----------------------------
-def encode_cursor(index: int):
-    return base64.b64encode(str(index).encode()).decode()
-
-
-def decode_cursor(cursor: Optional[str]):
-    if not cursor:
-        return 0
-    try:
-        return int(base64.b64decode(cursor).decode())
-    except:
-        return 0
-
-
-# -----------------------------
-# GET /orders
-# -----------------------------
 @app.get("/orders")
-def get_orders(
-    limit: int = 10,
-    cursor: Optional[str] = None,
-    response: Response = None,
-    client_id: str = Header("anonymous", alias="X-Client-Id"),
-):
+def list_orders(limit: int = 10, cursor: str | None = None):
+    start = int(cursor) if cursor else 0
 
-    check_rate_limit(client_id, response)
-
-    start = decode_cursor(cursor)
-
-    end = min(start + limit, TOTAL_ORDERS)
-
-    items = orders_catalog[start:end]
+    items = orders[start:start + limit]
 
     next_cursor = None
-
-    if end < TOTAL_ORDERS:
-        next_cursor = encode_cursor(end)
+    if start + limit < len(orders):
+        next_cursor = str(start + limit)
 
     return {
         "items": items,
-        "next_cursor": next_cursor,
+        "next_cursor": next_cursor
     }
+
+
+from fastapi.responses import JSONResponse
+
+@app.middleware("http")
+async def rate_limit(request, call_next):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+
+    client = request.headers.get("X-Client-Id")
+
+    if client:
+        now = time.time()
+
+        history = client_requests.get(client, [])
+        history = [t for t in history if now - t < WINDOW]
+
+        if len(history) >= RATE_LIMIT:
+            retry = max(1, int(WINDOW - (now - history[0])))
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded"},
+                headers={"Retry-After": str(retry)},
+            )
+
+        history.append(now)
+        client_requests[client] = history
+
+    return await call_next(request)
